@@ -2,10 +2,12 @@
 //! issue #30 Phase C).
 //!
 //! Serves the embedded UI plus JSON endpoints over `./stats.db`, bound to
-//! 127.0.0.1 only. Phase B added observe-only ingestion state: `GET
-//! /api/status` (db readiness, active/last run, flock probe, viewer-side
-//! rate/ETA, CSRF token) and `GET /api/runs` (run history). Phase C adds the
-//! state-changing surface: `POST /api/runs` (spawn the ingester as a
+//! 127.0.0.1 unless the operator opts in to a reverse-proxy deployment (see
+//! [`PublicOrigin`] and `GMAIL_STATS_WEB_BIND`). Phase B added observe-only
+//! ingestion state: `GET /api/status` (db readiness, active/last run, flock
+//! probe, viewer-side rate/ETA, CSRF token) and `GET /api/runs` (run
+//! history). Phase C adds the state-changing surface:
+//! `POST /api/runs` (spawn the ingester as a
 //! supervised child), `POST /api/runs/{id}/cancel` (SIGTERM the owned child,
 //! SIGKILL escalation), and `GET /api/runs/{id}/log` (in-memory stderr ring
 //! buffer of owned children).
@@ -78,6 +80,123 @@ const ROW_WAIT: Duration = Duration::from_secs(10);
 /// Grace period between SIGTERM and SIGKILL on cancel.
 const TERM_GRACE: Duration = Duration::from_secs(10);
 
+/// Bind address override for the viewer (default: loopback). Only meant for
+/// running behind an authenticating reverse proxy — the viewer has no login.
+const BIND_ENV: &str = "GMAIL_STATS_WEB_BIND";
+/// The one extra origin the viewer answers for, e.g.
+/// `https://gmail-stats.example.com`. See [`PublicOrigin`].
+const PUBLIC_ORIGIN_ENV: &str = "GMAIL_STATS_WEB_PUBLIC_ORIGIN";
+
+/// The single non-loopback origin the viewer is published at when it sits
+/// behind a reverse proxy (`GMAIL_STATS_WEB_PUBLIC_ORIGIN`).
+///
+/// It widens the two loopback-only guards by exactly one name, and nothing
+/// else: the Host guard additionally accepts this origin's authority, and the
+/// CSRF Origin check additionally accepts this exact origin. Every other
+/// layer (JSON content type, per-process token, Sec-Fetch-Site, no CORS) is
+/// unchanged. Unset, the viewer behaves exactly as before: loopback only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicOrigin {
+    /// Canonical serialized origin, as a browser sends it in `Origin`:
+    /// lowercase `scheme://host[:port]`, default port omitted.
+    origin: String,
+    /// Lowercase host name, without port.
+    host: String,
+    /// The port a `Host` header may carry: the explicit one, else the
+    /// scheme's default (which browsers omit but some proxies add).
+    port: u16,
+    /// Whether `port` is the scheme default, i.e. a bare `Host: name` (no
+    /// port) also refers to this origin.
+    default_port: bool,
+}
+
+impl PublicOrigin {
+    /// Parse `scheme://host[:port]`. Deliberately strict — this value decides
+    /// what the Host and Origin guards let through, so anything that is not
+    /// plainly an origin (path, query, userinfo, wildcard, IP literal in
+    /// brackets) is an error rather than a guess.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let bad = |why: &str| {
+            format!("{PUBLIC_ORIGIN_ENV} must look like https://host[:port] ({why}), got {raw:?}")
+        };
+        let (scheme, default_port, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+            ("https", 443u16, rest)
+        } else if let Some(rest) = raw.strip_prefix("http://") {
+            ("http", 80u16, rest)
+        } else {
+            return Err(bad("the scheme must be http or https"));
+        };
+        let (host, port) = match rest.split_once(':') {
+            Some((host, port)) => {
+                let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+                match port.parse::<u16>() {
+                    Ok(port) if digits && port != 0 => (host, port),
+                    _ => return Err(bad("the port must be 1-65535")),
+                }
+            }
+            None => (rest, default_port),
+        };
+        let label_ok = |label: &str| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        if host.is_empty() || !host.split('.').all(label_ok) {
+            return Err(bad(
+                "the host must be a plain DNS name or IPv4 address, with no path, \
+                 query, userinfo or trailing slash",
+            ));
+        }
+        let host = host.to_ascii_lowercase();
+        let is_default = port == default_port;
+        let origin = if is_default {
+            format!("{scheme}://{host}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        };
+        Ok(PublicOrigin {
+            origin,
+            host,
+            port,
+            default_port: is_default,
+        })
+    }
+
+    /// The canonical origin string (`scheme://host[:port]`).
+    pub fn as_str(&self) -> &str {
+        &self.origin
+    }
+
+    /// Does this `Host` header value name the public origin? Host names are
+    /// case-insensitive; the port must match, and may be omitted only when it
+    /// is the scheme default.
+    fn matches_host(&self, host_header: &str) -> bool {
+        let (name, port) = match host_header.rsplit_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host_header, None),
+        };
+        if !name.eq_ignore_ascii_case(&self.host) {
+            return false;
+        }
+        match port {
+            None => self.default_port,
+            Some(port) => {
+                port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>() == Ok(self.port)
+            }
+        }
+    }
+
+    /// Does this `Origin` header value equal the public origin? Browsers
+    /// serialize origins in lowercase with the default port omitted, which is
+    /// exactly the canonical form, so this is a plain comparison.
+    fn matches_origin(&self, origin_header: &str) -> bool {
+        origin_header == self.origin
+    }
+}
+
 /// Shared state for the router. Everything is read-only against the database;
 /// the rate window, CSRF token, child handles, and stderr ring buffers live
 /// purely in viewer memory and are never persisted.
@@ -95,6 +214,10 @@ pub struct AppState {
     ingester_bin: PathBuf,
     /// SIGTERM → SIGKILL escalation window (only tests shrink it).
     term_grace: Duration,
+    /// The reverse-proxy origin this viewer additionally answers for, if the
+    /// operator configured one. `None` (the default) keeps both the Host
+    /// guard and the CSRF Origin check loopback-only.
+    public_origin: Option<PublicOrigin>,
     /// Runs this viewer process spawned, by run_id. Entries persist after the
     /// child exits so the log stays readable; they are memory-only and gone on
     /// viewer restart (the child itself survives — kill_on_drop is false).
@@ -116,8 +239,8 @@ struct OwnedRun {
     exited: Arc<AtomicBool>,
 }
 
-/// Entry point used by the `web` binary: parse the port argument, bind to
-/// loopback, serve.
+/// Entry point used by the `web` binary: parse the port argument, bind (to
+/// loopback unless `GMAIL_STATS_WEB_BIND` says otherwise), serve.
 pub async fn serve() -> anyhow::Result<()> {
     let port: u16 = match std::env::args().nth(1) {
         Some(arg) => arg
@@ -128,16 +251,57 @@ pub async fn serve() -> anyhow::Result<()> {
     let db_path =
         PathBuf::from(std::env::var("GMAIL_STATS_DB").unwrap_or_else(|_| "./stats.db".to_string()));
 
-    let app = build_router(Arc::new(AppState::new(&db_path)));
+    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let bind_addr = parse_bind_addr(env(BIND_ENV).as_deref()).map_err(anyhow::Error::msg)?;
+    let public_origin = env(PUBLIC_ORIGIN_ENV)
+        .map(|raw| PublicOrigin::parse(&raw))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
 
-    // Loopback only, structurally. The port is the only knob.
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let state = AppState::new(&db_path).with_public_origin(public_origin.clone());
+    let app = build_router(Arc::new(state));
+
+    // Loopback by default. A non-loopback bind is an explicit opt-in for
+    // running behind a reverse proxy; the Host guard still rejects every
+    // name except loopback and the configured public origin.
+    let listener = tokio::net::TcpListener::bind((bind_addr, port)).await?;
     // Report the bound address, not the requested port: with port 0 the OS
     // picks an ephemeral port, and the printed URL must be the real one.
     let local_addr = listener.local_addr()?;
     println!("gmail-stats web viewer listening on http://{local_addr}/");
+    if let Some(origin) = &public_origin {
+        println!(
+            "also answering for the reverse-proxy origin {}",
+            origin.as_str()
+        );
+    }
+    if !bind_addr.is_loopback() {
+        eprintln!(
+            "warning: {BIND_ENV}={bind_addr} exposes the viewer beyond this machine. It has \
+             no login of its own and can start ingest runs: only do this behind a reverse \
+             proxy that authenticates every request."
+        );
+        if public_origin.is_none() {
+            eprintln!(
+                "warning: {PUBLIC_ORIGIN_ENV} is not set, so requests for any host name \
+                 other than localhost/127.0.0.1 will be answered 403."
+            );
+        }
+    }
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Resolve the listen address: `GMAIL_STATS_WEB_BIND` if set, else loopback.
+/// Only literal IP addresses are accepted (no names, no ports — the port is
+/// the positional argument).
+fn parse_bind_addr(raw: Option<&str>) -> Result<std::net::IpAddr, String> {
+    match raw {
+        None => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        Some(raw) => raw.parse().map_err(|_| {
+            format!("{BIND_ENV} must be an IP address such as 127.0.0.1 or 0.0.0.0, got {raw:?}")
+        }),
+    }
 }
 
 /// Resolve the ingester binary: env override first, then a sibling of the
@@ -186,9 +350,17 @@ impl AppState {
             rate: Mutex::new(RateWindow::default()),
             ingester_bin,
             term_grace,
+            public_origin: None,
             children: Mutex::new(HashMap::new()),
             spawn_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Additionally answer for one reverse-proxy origin (see
+    /// [`PublicOrigin`]). `None` restores the loopback-only default.
+    pub fn with_public_origin(mut self, public_origin: Option<PublicOrigin>) -> Self {
+        self.public_origin = public_origin;
+        self
     }
 }
 
@@ -203,20 +375,34 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/runs/{id}/cancel", post(cancel_run))
         .route("/api/runs/{id}/log", get(run_log))
         .fallback(not_found)
-        .layer(middleware::from_fn(host_guard_and_security_headers))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            host_guard_and_security_headers,
+        ))
         .with_state(state)
 }
 
+/// Is this `Host` header value one the viewer answers for? Loopback names
+/// always (any port); plus the configured reverse-proxy origin's authority,
+/// if there is one.
+fn host_allowed(host: &str, public_origin: Option<&PublicOrigin>) -> bool {
+    let name = host.rsplit_once(':').map_or(host, |(name, _port)| name);
+    name == "127.0.0.1"
+        || name == "localhost"
+        || public_origin.is_some_and(|origin| origin.matches_host(host))
+}
+
 /// DNS-rebinding guard plus defense-in-depth headers on every response.
-async fn host_guard_and_security_headers(req: Request, next: Next) -> Response {
+async fn host_guard_and_security_headers(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let host_allowed = req
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-        .map(|host| {
-            let name = host.rsplit_once(':').map_or(host, |(name, _port)| name);
-            name == "127.0.0.1" || name == "localhost"
-        })
+        .map(|host| host_allowed(host, state.public_origin.as_ref()))
         .unwrap_or(false);
     if !host_allowed {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
@@ -792,12 +978,17 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Is this Origin header value an allowed same-machine origin? Only
-/// `http://127.0.0.1[:port]` and `http://localhost[:port]` qualify — the port
-/// is not pinned (mirroring the Host guard: any loopback-origin page served
-/// to this browser is the same local user, and the token check is the
-/// unforgeable layer).
-fn origin_allowed(origin: &str) -> bool {
+/// Is this Origin header value an allowed origin? `http://127.0.0.1[:port]`
+/// and `http://localhost[:port]` always qualify — the port is not pinned
+/// (mirroring the Host guard: any loopback-origin page served to this browser
+/// is the same local user, and the token check is the unforgeable layer).
+/// With a reverse-proxy origin configured, that exact origin qualifies too.
+fn origin_allowed(origin: &str, public_origin: Option<&PublicOrigin>) -> bool {
+    loopback_origin(origin) || public_origin.is_some_and(|public| public.matches_origin(origin))
+}
+
+/// Is this Origin header value a loopback http origin?
+fn loopback_origin(origin: &str) -> bool {
     let Some(rest) = origin.strip_prefix("http://") else {
         return false;
     };
@@ -822,7 +1013,8 @@ fn origin_allowed(origin: &str) -> bool {
 ///    that fails because this server never emits CORS headers.
 /// 2. `X-Gmail-Stats-Csrf` must equal the per-process CSPRNG token, which is
 ///    obtainable only via the same-origin `GET /api/status`.
-/// 3. If `Origin` is present it must be a loopback http origin; if
+/// 3. If `Origin` is present it must be a loopback http origin (or the
+///    configured reverse-proxy origin, exactly); if
 ///    `Sec-Fetch-Site` is present it must be `same-origin` or `none`. Absent
 ///    headers pass: curl is the same local user, who can already run the CLI.
 // The Err variant is a full HTTP Response by design (it is sent as-is);
@@ -855,7 +1047,9 @@ fn check_csrf(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     }
 
     if let Some(origin) = headers.get(header::ORIGIN) {
-        let allowed = origin.to_str().is_ok_and(origin_allowed);
+        let allowed = origin
+            .to_str()
+            .is_ok_and(|origin| origin_allowed(origin, state.public_origin.as_ref()));
         if !allowed {
             return Err(json_error(
                 StatusCode::FORBIDDEN,
@@ -2057,7 +2251,7 @@ mod tests {
             "http://localhost",
             "http://localhost:1",
         ] {
-            assert!(origin_allowed(good), "{good} should be allowed");
+            assert!(origin_allowed(good, None), "{good} should be allowed");
         }
         for bad in [
             "https://127.0.0.1:7878",
@@ -2070,7 +2264,138 @@ mod tests {
             "null",
             "",
         ] {
-            assert!(!origin_allowed(bad), "{bad} must be rejected");
+            assert!(!origin_allowed(bad, None), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn public_origin_parses_strictly_and_canonicalizes() {
+        for (raw, canonical) in [
+            ("https://stats.example.com", "https://stats.example.com"),
+            ("https://Stats.Example.COM", "https://stats.example.com"),
+            ("https://stats.example.com:443", "https://stats.example.com"),
+            (
+                "https://stats.example.com:8443",
+                "https://stats.example.com:8443",
+            ),
+            ("http://nas.lan:7878", "http://nas.lan:7878"),
+            ("http://nas.lan:80", "http://nas.lan"),
+            ("http://10.0.0.5:7878", "http://10.0.0.5:7878"),
+        ] {
+            let origin = PublicOrigin::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(origin.as_str(), canonical, "{raw}");
+        }
+        for bad in [
+            "",
+            "stats.example.com",
+            "ftp://stats.example.com",
+            "https://",
+            "https://stats.example.com/",
+            "https://stats.example.com/path",
+            "https://stats.example.com?x=1",
+            "https://user@stats.example.com",
+            "https://*.example.com",
+            "https://stats..example.com",
+            "https://-stats.example.com",
+            "https://stats.example.com:",
+            "https://stats.example.com:0",
+            "https://stats.example.com:99999",
+            "https://stats.example.com:+443",
+            "https://[::1]:7878",
+            "https://stats.example.com https://evil.example",
+        ] {
+            assert!(
+                PublicOrigin::parse(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn host_guard_admits_loopback_and_only_the_configured_public_host() {
+        // Default: loopback names only, any port — exactly the old behavior.
+        for good in ["127.0.0.1", "127.0.0.1:7878", "localhost", "localhost:1"] {
+            assert!(host_allowed(good, None), "{good}");
+        }
+        for bad in [
+            "stats.example.com",
+            "attacker.example",
+            "",
+            "127.0.0.1.evil.example",
+        ] {
+            assert!(!host_allowed(bad, None), "{bad}");
+        }
+
+        let default_port = PublicOrigin::parse("https://stats.example.com").unwrap();
+        for good in [
+            "stats.example.com",
+            "STATS.EXAMPLE.COM",
+            "stats.example.com:443",
+            "localhost:7878",
+            "127.0.0.1",
+        ] {
+            assert!(host_allowed(good, Some(&default_port)), "{good}");
+        }
+        for bad in [
+            "stats.example.com:80",
+            "stats.example.com:8443",
+            "stats.example.com:",
+            "stats.example.com:+443",
+            "sub.stats.example.com",
+            "stats.example.com.evil.example",
+            "example.com",
+            "attacker.example",
+        ] {
+            assert!(!host_allowed(bad, Some(&default_port)), "{bad}");
+        }
+
+        // An explicit non-default port must be present in Host.
+        let custom_port = PublicOrigin::parse("https://stats.example.com:8443").unwrap();
+        assert!(host_allowed("stats.example.com:8443", Some(&custom_port)));
+        assert!(!host_allowed("stats.example.com", Some(&custom_port)));
+        assert!(!host_allowed("stats.example.com:443", Some(&custom_port)));
+    }
+
+    #[test]
+    fn origin_allowlist_adds_exactly_the_public_origin() {
+        let public = PublicOrigin::parse("https://stats.example.com").unwrap();
+        for good in [
+            "https://stats.example.com",
+            "http://127.0.0.1:7878",
+            "http://localhost",
+        ] {
+            assert!(origin_allowed(good, Some(&public)), "{good}");
+        }
+        for bad in [
+            "http://stats.example.com",
+            "https://stats.example.com:443",
+            "https://stats.example.com:8443",
+            "https://stats.example.com/",
+            "https://STATS.example.com",
+            "https://sub.stats.example.com",
+            "https://stats.example.com.evil.example",
+            "https://evil.example",
+            "https://127.0.0.1:7878",
+            "null",
+            "",
+        ] {
+            assert!(!origin_allowed(bad, Some(&public)), "{bad}");
+        }
+        // And without one, the public origin is just another foreign origin.
+        assert!(!origin_allowed("https://stats.example.com", None));
+    }
+
+    #[test]
+    fn bind_address_defaults_to_loopback_and_rejects_non_addresses() {
+        assert!(parse_bind_addr(None).unwrap().is_loopback());
+        assert!(parse_bind_addr(Some("127.0.0.1")).unwrap().is_loopback());
+        assert_eq!(
+            parse_bind_addr(Some("0.0.0.0")).unwrap().to_string(),
+            "0.0.0.0"
+        );
+        assert_eq!(parse_bind_addr(Some("::")).unwrap().to_string(), "::");
+        for bad in ["localhost", "0.0.0.0:7878", "all", "10.0.0"] {
+            assert!(parse_bind_addr(Some(bad)).is_err(), "{bad}");
         }
     }
 
