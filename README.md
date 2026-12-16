@@ -231,3 +231,52 @@ sqlite> select count(distinct(mail_id)) from seen_mails;
 sqlite> select * from senders order by mails_sent asc;
 ...
 ```
+
+Or use the web viewer, which serves the same statistics (and can start and
+watch ingest runs) from your browser:
+
+```console
+$ cargo run --bin web          # optional argument: port (default 7878)
+gmail-stats web viewer listening on http://127.0.0.1:7878/
+```
+
+By default the viewer listens on loopback only, answers only for the host
+names `localhost` and `127.0.0.1`, and accepts state-changing requests only
+from those origins.
+
+### Running the viewer behind a reverse proxy
+
+The viewer has **no login of its own** and can start ingest runs, so do not
+expose it directly. To publish it under a real host name, put it behind a
+reverse proxy that authenticates every request (single sign-on, HTTP auth, a
+VPN-only listener, ...) and set two environment variables:
+
+* `GMAIL_STATS_WEB_PUBLIC_ORIGIN` — the one origin the proxy serves the viewer
+  at, e.g. `https://gmail-stats.example.com` (scheme, host and optional port;
+  no path, no wildcard). The viewer then also answers for that `Host`, and
+  accepts state-changing requests from exactly that `Origin`. Everything else
+  stays refused, and the rest of the CSRF protection (per-process token, JSON
+  content type, `Sec-Fetch-Site`, no CORS) is unchanged.
+* `GMAIL_STATS_WEB_BIND` — the IP address to listen on (default `127.0.0.1`).
+  Only change it when the proxy cannot reach the viewer's loopback interface,
+  e.g. `0.0.0.0` inside a container whose port is not published.
+
+```console
+$ GMAIL_STATS_WEB_BIND=0.0.0.0 \
+  GMAIL_STATS_WEB_PUBLIC_ORIGIN=https://gmail-stats.example.com \
+  cargo run --bin web
+```
+
+The proxy must pass the browser's `Host` and `Origin` headers through
+unchanged (in nginx: `proxy_set_header Host $http_host;`).
+
+Two things to know when the viewer runs on a different machine than your
+browser:
+
+* **Takeout imports** take a path on the *viewer's* machine: copy the mbox
+  file there first, then paste its absolute path.
+* **Gmail API scans** still use the installed-app OAuth flow, whose consent
+  redirect goes to `http://localhost:8085` on the machine running the
+  ingester. From a remote browser that redirect will not arrive unless you
+  forward the port (e.g. `ssh -L 8085:localhost:8085 <server>`). Running the
+  scan from a terminal on the server, or using the Takeout import, avoids it.

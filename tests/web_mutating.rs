@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use gmail_stats::ingest;
-use gmail_stats::webapp::{build_router, AppState};
+use gmail_stats::webapp::{build_router, AppState, PublicOrigin};
 
 const FAKE_INGESTER: &str = env!("CARGO_BIN_EXE_fake_ingester");
 const REAL_INGESTER: &str = env!("CARGO_BIN_EXE_gmail_stats");
@@ -108,10 +108,18 @@ struct PostSpec<'a> {
 }
 
 async fn post(state: &Arc<AppState>, spec: PostSpec<'_>) -> (StatusCode, Value, HeaderMap) {
+    post_to_host(state, "127.0.0.1:7878", spec).await
+}
+
+async fn post_to_host(
+    state: &Arc<AppState>,
+    host: &str,
+    spec: PostSpec<'_>,
+) -> (StatusCode, Value, HeaderMap) {
     let mut builder = Request::builder()
         .method("POST")
         .uri(spec.uri)
-        .header(header::HOST, "127.0.0.1:7878");
+        .header(header::HOST, host);
     if let Some(content_type) = spec.content_type {
         builder = builder.header(header::CONTENT_TYPE, content_type);
     }
@@ -787,4 +795,262 @@ async fn losing_the_flock_race_after_the_precheck_is_still_409() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "run_active");
+}
+
+// --- reverse-proxy deployment (GMAIL_STATS_WEB_PUBLIC_ORIGIN) ---
+
+const PROXY_HOST: &str = "stats.example.com";
+const PROXY_ORIGIN: &str = "https://stats.example.com";
+
+/// A viewer configured the way `serve()` does it when
+/// GMAIL_STATS_WEB_PUBLIC_ORIGIN is set.
+fn proxied_state_for(db: &Path) -> Arc<AppState> {
+    Arc::new(
+        AppState::configured(db, PathBuf::from(FAKE_INGESTER), Duration::from_millis(400))
+            .with_public_origin(Some(PublicOrigin::parse(PROXY_ORIGIN).unwrap())),
+    )
+}
+
+async fn get_from_host(state: &Arc<AppState>, host: &str, uri: &str) -> (StatusCode, Value) {
+    let response = app(state)
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body, headers) = read_json(response).await;
+    assert_no_cors(&headers, uri);
+    (status, body)
+}
+
+/// What a browser at the proxy origin sends: the proxy's Host, its https
+/// Origin, same-origin fetch metadata, and the token it read from the
+/// same-origin /api/status.
+async fn post_via_proxy(state: &Arc<AppState>, uri: &str, body: Value) -> (StatusCode, Value) {
+    let (status, status_body) = get_from_host(state, PROXY_HOST, "/api/status").await;
+    assert_eq!(status, StatusCode::OK, "status via the proxy host");
+    let token = status_body["csrf_token"].as_str().unwrap().to_string();
+    let (status, body, headers) = post_to_host(
+        state,
+        PROXY_HOST,
+        PostSpec {
+            uri,
+            content_type: Some("application/json"),
+            token: Some(&token),
+            origin: Some(PROXY_ORIGIN),
+            sec_fetch_site: Some("same-origin"),
+            body: &body.to_string(),
+        },
+    )
+    .await;
+    assert_no_cors(&headers, uri);
+    (status, body)
+}
+
+async fn wait_done(state: &Arc<AppState>, run_id: i64) {
+    wait_status(
+        state,
+        |s| {
+            s["active_run"].is_null()
+                && s["last_run"]["run_id"].as_i64() == Some(run_id)
+                && s["last_run"]["state"] == "done"
+        },
+        "spawned run to complete",
+    )
+    .await;
+}
+
+/// Both ingest flows launch through the proxy origin: a Takeout mbox import
+/// and a Gmail API scan (the spawn path is identical up to argv; OAuth itself
+/// happens inside the ingester and is untouched by the viewer's guards).
+#[tokio::test]
+async fn proxy_origin_starts_both_ingest_flows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("stats.db");
+    let mbox = write_mbox(dir.path());
+    set_fake_mode(dir.path(), "complete");
+    let state = proxied_state_for(&db);
+
+    let (status, body) = post_via_proxy(
+        &state,
+        "/api/runs",
+        json!({ "source": "mbox", "path": mbox }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "mbox via proxy: {body}");
+    wait_done(&state, body["run_id"].as_i64().unwrap()).await;
+
+    let (status, body) =
+        post_via_proxy(&state, "/api/runs", json!({ "source": "gmail_api" })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "scan via proxy: {body}");
+    let run_id = body["run_id"].as_i64().unwrap();
+    wait_done(&state, run_id).await;
+    let (_, runs) = get_from_host(&state, PROXY_HOST, "/api/runs?limit=50").await;
+    let sources: Vec<&str> = runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|run| run["source"].as_str())
+        .collect();
+    assert!(
+        sources.contains(&"mbox") && sources.contains(&"gmail_api"),
+        "{sources:?}"
+    );
+}
+
+/// Cancel is the other mutating route; it must pass the same way.
+#[tokio::test]
+async fn proxy_origin_can_cancel_its_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("stats.db");
+    let mbox = write_mbox(dir.path());
+    set_fake_mode(dir.path(), "hang_trap");
+    let state = proxied_state_for(&db);
+
+    let (status, body) = post_via_proxy(
+        &state,
+        "/api/runs",
+        json!({ "source": "mbox", "path": mbox }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let run_id = body["run_id"].as_i64().unwrap();
+
+    let (status, body) =
+        post_via_proxy(&state, &format!("/api/runs/{run_id}/cancel"), json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "cancel via proxy: {body}");
+    wait_status(
+        &state,
+        |s| s["active_run"].is_null(),
+        "cancelled run to end",
+    )
+    .await;
+    assert_eq!(
+        run_state(&state, run_id).await.as_deref(),
+        Some("cancelled")
+    );
+}
+
+/// The default (no public origin) is unchanged: the proxy's name is just
+/// another foreign host, and its origin is just another hostile origin.
+#[tokio::test]
+async fn without_a_public_origin_the_proxy_name_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("stats.db");
+    let mbox = write_mbox(dir.path());
+    let state = state_for(&db);
+    let token = csrf_token(&state).await;
+    let body = json!({ "source": "mbox", "path": mbox }).to_string();
+
+    let (status, _) = get_from_host(&state, PROXY_HOST, "/api/status").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "foreign Host on GET");
+
+    for host in [PROXY_HOST, "127.0.0.1:7878"] {
+        let (status, _, _) = post_to_host(
+            &state,
+            host,
+            PostSpec {
+                uri: "/api/runs",
+                content_type: Some("application/json"),
+                token: Some(&token),
+                origin: Some(PROXY_ORIGIN),
+                sec_fetch_site: Some("same-origin"),
+                body: &body,
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "Host {host}");
+    }
+}
+
+/// A configured public origin widens the guards by exactly that one name:
+/// look-alike hosts and origins, cross-site requests and token-less requests
+/// are all still refused, and loopback access keeps working.
+#[tokio::test]
+async fn public_origin_widens_the_guards_by_exactly_one_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("stats.db");
+    let mbox = write_mbox(dir.path());
+    set_fake_mode(dir.path(), "complete");
+    let state = proxied_state_for(&db);
+    let token = csrf_token(&state).await;
+    let body = json!({ "source": "mbox", "path": mbox }).to_string();
+
+    for host in [
+        "evil.example",
+        "stats.example.com.evil.example",
+        "sub.stats.example.com",
+        "stats.example.com:8443",
+        "stats.example.com:80",
+        "xstats.example.com",
+    ] {
+        let (status, _) = get_from_host(&state, host, "/api/status").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "Host {host}");
+    }
+    for host in [PROXY_HOST, "STATS.example.com", "stats.example.com:443"] {
+        let (status, _) = get_from_host(&state, host, "/api/status").await;
+        assert_eq!(status, StatusCode::OK, "Host {host}");
+    }
+
+    for origin in [
+        "http://stats.example.com",
+        "https://stats.example.com:8443",
+        "https://stats.example.com.evil.example",
+        "https://sub.stats.example.com",
+        "https://evil.example",
+        "https://stats.example.com/",
+        "null",
+    ] {
+        let (status, _, _) = post_to_host(
+            &state,
+            PROXY_HOST,
+            PostSpec {
+                uri: "/api/runs",
+                content_type: Some("application/json"),
+                token: Some(&token),
+                origin: Some(origin),
+                sec_fetch_site: None,
+                body: &body,
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "Origin {origin}");
+    }
+
+    // The right origin is not enough on its own: fetch metadata and the
+    // token are still enforced.
+    for (token, site) in [(Some(token.as_str()), "cross-site"), (None, "same-origin")] {
+        let (status, _, _) = post_to_host(
+            &state,
+            PROXY_HOST,
+            PostSpec {
+                uri: "/api/runs",
+                content_type: Some("application/json"),
+                token,
+                origin: Some(PROXY_ORIGIN),
+                sec_fetch_site: Some(site),
+                body: &body,
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "token {token:?} site {site}");
+    }
+
+    // Loopback access (a health check, an SSH tunnel) still works.
+    let (status, body, _) = post_valid(
+        &state,
+        "/api/runs",
+        json!({ "source": "mbox", "path": mbox }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "loopback with a public origin: {body}"
+    );
+    wait_done(&state, body["run_id"].as_i64().unwrap()).await;
 }
